@@ -1,0 +1,77 @@
+# Reusable test of the image (called by image.yml): fetch the upstream release of upstream.env, build for linux/amd64
+# into the runner's Docker, scan it with trivy (any HIGH or CRITICAL finding fails), check it has no shell and does not
+# run as root, then run it the way it is deployed (read-only, 65532, no capabilities, /srv/data in memory) with a
+# throw-away token: / must answer, the health check must turn healthy, and neither the token nor the URL secret may
+# show in the process's command line or in the log. Nothing is pushed here.
+name: test
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Upstream sources (upstream.env)
+        run: ./fetch-upstream.sh
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Test build (linux/amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          pull: true
+          load: true
+          tags: telepush:scan
+      - name: trivy (HIGH, CRITICAL, fixed or not)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            aquasec/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969 \
+            image --exit-code 1 --severity HIGH,CRITICAL --scanners vuln,secret --no-progress telepush:scan
+      - name: Not root, no shell
+        run: |
+          test "$(docker image inspect -f '{{.Config.User}}' telepush:scan)" = 65532:65532
+          if docker run --rm --entrypoint sh telepush:scan -c true 2>/dev/null; then
+            echo "the image has a shell"; exit 1
+          fi
+      - name: Runs read-only as 65532, answers, healthy, no secret in argv or log
+        run: |
+          # throw-away values for this run only; the bot never talks to Telegram in webhook mode until it gets an update
+          APP_TOKEN="123456:$(openssl rand -hex 16)"
+          APP_URL_SECRET=$(openssl rand -hex 12)
+          export APP_TOKEN APP_URL_SECRET
+          docker run -d --name tp-test --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --memory 64m --pids-limit 64 --tmpfs /srv/data:size=8m,uid=65532,gid=65532,mode=0700 \
+            -e APP_TOKEN -e APP_URL_SECRET -e APP_METRICS=true -p 127.0.0.1:8080:8080 telepush:scan
+          ok=''
+          for _ in $(seq 1 30); do
+            if curl -fsS -o /dev/null http://127.0.0.1:8080/; then ok=1; break; fi
+            sleep 1
+          done
+          docker logs tp-test 2>&1 | grep -vF -e "$APP_TOKEN" -e "$APP_URL_SECRET" | tail -n 20
+          test -n "$ok"
+          curl -fsS -o /dev/null http://127.0.0.1:8080/metrics
+          # the webhook route carries the URL secret: it exists (400 for an empty update), a wrong one does not (404)
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:8080/api/updates_$APP_URL_SECRET")" != 404
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8080/api/updates_wrong)" = 404
+          if docker top tp-test -o args | grep -qF -e "$APP_TOKEN" -e "$APP_URL_SECRET"; then
+            echo "a secret is in the command line"; exit 1
+          fi
+          if docker logs tp-test 2>&1 | grep -qF -e "$APP_TOKEN" -e "$APP_URL_SECRET"; then
+            echo "a secret is in the log"; exit 1
+          fi
+          for _ in $(seq 1 20); do
+            s=$(docker inspect -f '{{.State.Health.Status}}' tp-test)
+            [ "$s" = healthy ] && break
+            sleep 3
+          done
+          echo "health: $s"
+          test "$s" = healthy
+          docker rm -f tp-test

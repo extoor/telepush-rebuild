@@ -1,0 +1,11 @@
+# Go and distroless base images (Dockerfile FROM) and the GitHub Actions; new upstream telepush releases: .github/workflows/upstream.yml
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

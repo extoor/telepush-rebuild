@@ -1,0 +1,34 @@
+# Daily check for a new telepush release upstream (github.com/muety/telepush). Fails (red badge, notice with the steps) when
+# the latest release is newer than TELEPUSH_VERSION in upstream.env: the bump is done by hand, because the upstream
+# Dockerfile may have changed (fetch-upstream.sh compares it with upstream/Dockerfile).
+name: upstream
+
+on:
+  schedule:
+    - cron: '7 6 * * *'   # daily 06:07 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Latest upstream release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          . ./upstream.env
+          latest=$(gh release view -R muety/telepush --json tagName -q .tagName)
+          echo "built: $TELEPUSH_VERSION, upstream latest: $latest"
+          if [ "$latest" != "$TELEPUSH_VERSION" ] && \
+             [ "$(printf '%s\n%s\n' "$TELEPUSH_VERSION" "$latest" | sort -V | tail -n 1)" = "$latest" ]; then
+            echo "::error title=new telepush release::$latest is out (built: $TELEPUSH_VERSION). Read its notes, set TELEPUSH_VERSION, TELEPUSH_COMMIT (git ls-remote --tags https://github.com/muety/telepush.git $latest^{}) and REVISION=1 in upstream.env, run ./fetch-upstream.sh, push."
+            exit 1
+          fi
